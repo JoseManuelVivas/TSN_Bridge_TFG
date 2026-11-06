@@ -1,49 +1,91 @@
 # TSN_Bridge_TFG
-**Virtualización de un bridge TSN con soporte para TAS (Time-Aware Shaper, IEEE 802.1Qbv)**
 
-Este repositorio contiene el código fuente de mi Trabajo de Fin de Grado (TFG), centrado en el desarrollo de un bridge de red en espacio de usuario utilizando la tecnología **AF_XDP** de Linux. El bridge reenvía tráfico entre interfaces de red con latencia ultra-baja y determinista, e implementa un **Time-Aware Shaper (TAS)** basado en una Gate Control List (GCL) para controlar el acceso al medio en ventanas de tiempo, tal y como define el estándar IEEE 802.1Qbv dentro del ecosistema TSN (Time-Sensitive Networking).
+**User-space TSN bridge on AF_XDP with an IEEE 802.1Qbv Time-Aware Shaper**
 
-## Características principales
+Bachelor's thesis (TFG) · Computer Engineering · University of Zaragoza · Computer Architecture Group of Zaragoza (gaZ) · 2026
 
-- **Bridge AF_XDP en espacio de usuario**: los paquetes son redirigidos desde el driver de red al proceso de usuario mediante el mecanismo XDP, evitando el procesamiento completo por la pila de red del kernel.
-- **Doble plano de datos**:
-  - **Kernel (eBPF/XDP)**: programa XDP mínimo que redirige paquetes al socket AF_XDP correspondiente mediante un mapa `XSKMAP`. También registra timestamps de llegada (`bpf_ktime_get_ns`) en un `BPF_MAP_TYPE_RINGBUF` para medición de latencia por salto.
-  - **Usuario (C)**: gestiona los sockets AF_XDP, los anillos RX/TX, la UMEM y la lógica de reenvío y clasificación de tráfico.
-- **TAS / GCL (IEEE 802.1Qbv)**: el bridge clasifica los paquetes por VLAN (PCP) y los encola en colas software. Un hilo dedicado implementa la Gate Control List como ejecutivo cíclico, abriendo y cerrando cada cola según ventanas de tiempo configurables.
-- **Medición de latencia por salto**: timestamps XDP en cada bridge de la cadena permiten calcular la latencia entre bridges sin necesidad de relojes externos, aprovechando que todos los procesos comparten `CLOCK_MONOTONIC` en la misma máquina.
-- **Topología de emulación con Mininet**: cadena de 3 bridges virtuales (`H1 - BR1 - BR2 - BR3 - H2`) con etiquetado VLAN 802.1Q y dos clases de tráfico (TSN crítico y best-effort).
+This project is a Linux Ethernet bridge that runs entirely in user space on top of **AF_XDP** and implements the **Time-Aware Shaper (TAS, IEEE 802.1Qbv)** from the Time-Sensitive Networking (TSN) family of standards.
 
-## Requisitos del sistema
+Emulating TAS in Mininet usually means using `taprio`, which needs multi-queue interfaces that Mininet's `veth` pairs do not provide, so previous approaches had to **patch and rebuild the kernel**. This bridge does the shaping in user space instead, so it runs on a **stock Linux kernel** in any Mininet topology, which makes TSN experiments much easier to reproduce.
 
-- **OS**: Linux Kernel 5.4 o superior (recomendado 5.15+ para mejor soporte XDP).
-- **Librerías**: `libelf`, `zlib`, `libbpf` y `libxdp`.
-- **Herramientas**: `clang`, `llvm`, `gcc`, `make` y `mininet`.
+![Bridge architecture](img/architecture.png)
 
-Instalación de dependencias en Ubuntu/Debian:
+## Key results
+
+Measured on a chain of 3 bridges (`H1 - BR1 - BR2 - BR3 - H2`) in Mininet, with two traffic classes separated by VLAN/PCP and a 10 ms GCL cycle (7 ms critical, 3 ms best-effort).
+
+| Metric | Result |
+| --- | --- |
+| Per-hop forwarding latency (median, XDP timestamps) | ~135 µs |
+| Mean end-to-end RTT, critical vs best-effort | 2.7 ms vs 16.0 ms |
+| p99 RTT of critical traffic, free-running vs GCL-synchronised sender | 3.0 ms → 144 µs (≈21×) |
+| Loss with the synchronised sender | 0 / 1,000 packets |
+
+![RTT CDF: critical vs best-effort traffic](img/rtt_cdf.png)
+
+Aligning the sender with the opening of the critical window removes almost all of the waiting time at the gates:
+
+![RTT CDF: synchronised vs free-running sender](img/synced_vs_unsynced.png)
+
+## How it works
+
+- **Kernel plane (eBPF/XDP).** A minimal XDP program on each interface redirects every frame to its AF_XDP socket through an `XSKMAP`. For ICMP packets it also records an arrival timestamp (`bpf_ktime_get_ns`) in a `BPF_MAP_TYPE_RINGBUF`, which is how per-hop latency is measured.
+- **User plane (C).** One process manages the AF_XDP sockets, the RX/TX rings and the UMEM. Received frames are classified by the PCP field of their 802.1Q tag into 8 software queues.
+- **TAS / GCL.** A dedicated thread runs the Gate Control List as a cyclic executive on `CLOCK_TAI`, opening and closing each queue's gate with microsecond precision. Frames whose window has closed are dropped rather than sent late. The GCL, the VLANs and the per-bridge cycle offsets are configured in `scripts/usecase.xml`.
+- **Dual UMEM.** Sharing one UMEM between two `veth` interfaces fails with `EFAULT`, since shared-UMEM mode is meant for queues of the same device. Each interface therefore has its own UMEM, and forwarding copies the frame between them.
+- **Per-hop measurement.** All bridges share the host's `CLOCK_MONOTONIC`, so XDP timestamps from different bridges can be compared directly without clock synchronisation.
+
+## Requirements
+
+- Linux kernel 5.4 or later (5.15+ recommended for better XDP support). Developed and tested on Ubuntu with kernel 6.17.
+- Libraries: `libelf`, `zlib`, `libbpf`, `libxdp`.
+- Tools: `clang`, `llvm`, `gcc`, `make`, `mininet`.
+
+On Ubuntu/Debian:
+
 ```bash
 sudo apt update && sudo apt install -y clang llvm libelf-dev libpcap-dev gcc-multilib build-essential libbpf-dev libxdp-dev mininet
 ```
 
-## Compilación
+## Build
 
 ```bash
 make
 ```
 
-## Ejecución
+## Run
 
 ```bash
-# 1. Arrancar la topología Mininet
+# 1. Start the Mininet topology
 sudo python3 scripts/usecase.py
 
-# 2. Lanzar los bridges (uno por terminal dentro de Mininet)
+# 2. Start one bridge per switch (one terminal each, inside Mininet)
 #    s1: sudo build/af_xdp_user s1-eth1 s1-eth2
 #    s2: sudo build/af_xdp_user s2-eth1 s2-eth2
 #    s3: sudo build/af_xdp_user s3-eth1 s3-eth2
 
-# 3. Analizar latencias extremo a extremo
+# 3. End-to-end latency analysis
 python3 scripts/analyze_latency.py /tmp/vlan100.txt /tmp/vlan101.txt
 
-# 4. Analizar latencia por salto (timestamps XDP)
+# 4. Per-hop latency analysis (XDP timestamps)
 python3 scripts/analyze_hops.py /tmp/ts_s1-eth1.csv /tmp/ts_s2-eth1.csv /tmp/ts_s3-eth1.csv
 ```
+
+## Limitations
+
+- `veth` interfaces have no native XDP driver, so XDP runs in generic (SKB) mode and AF_XDP in copy mode. On a NIC with native XDP and zero-copy support (e.g. `i40e`, `mlx5`), forwarding latency should be noticeably lower.
+- The dispatcher sends frames as fast as the system allows and does not model a physical link rate.
+- Guard bands are not implemented yet, and the use case only uses 2 of the 8 queues.
+- All bridges share one host clock. A distributed deployment would need gPTP (IEEE 802.1AS).
+
+## Future work
+
+Zero-copy mode on real NICs, guard bands, more traffic classes, automatic GCL synthesis (e.g. with the gaZ group's ILP-based scheduler), gPTP synchronisation, and other TSN mechanisms such as frame preemption (802.1Qbu) and per-stream filtering (802.1Qci).
+
+## Thesis
+
+The full thesis (in Spanish) is *Bridge software TSN con AF_XDP para emulación determinista en entornos virtualizados*, supervised by Juan Segarra Flor and Alex Gracia Rodríguez (University of Zaragoza, 2026).
+
+## Author
+
+José Manuel Vivas Pozuelo · [LinkedIn](https://linkedin.com/in/jose-manuel-vivas-pozuelo)
